@@ -17,8 +17,9 @@ git clone git@github.com:zonshy/omarchy.git
 cd omarchy
 chmod +x omarchy-mbp2016-fix.sh
 
-# Undo Wi-Fi/DNS changes & reload driver
+# Undo Wi-Fi/DNS changes & reload driver (add --poweroff for cold reset if BCM43602 crashed)
 sudo ./omarchy-mbp2016-fix.sh --rollback-wifi
+sudo ./omarchy-mbp2016-fix.sh --rollback-wifi --poweroff
 
 # Inspect PCI, firmware, rfkill, and dmesg
 sudo ./omarchy-mbp2016-fix.sh --diag

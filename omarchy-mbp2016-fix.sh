@@ -15,6 +15,7 @@ DO_DNS=0
 DO_MIRRORS=0
 DO_ROLLBACK_WIFI=0
 DO_DIAG=0
+DO_POWEROFF=0
 EXPLICIT_SECTION=0
 
 usage() {
@@ -27,7 +28,8 @@ Options:
   --touchbar          Install T1 Touch Bar DKMS driver (with skip_acpi_power=1 freeze guard)
   --dns               Configure fast fallback DNS in systemd-resolved
   --mirrors           Refresh Arch pacman mirrorlist using reflector
-  --rollback-wifi     Undo Wi-Fi/DNS changes, reload brcmfmac, and restart network services
+  --rollback-wifi     Undo Wi-Fi/DNS changes, remove all brcmfmac43602*.txt, reload driver
+  --poweroff          Cold power-off after rollback/fix (clears wedged BCM43602 firmware SRAM)
   --diag              Print hardware, PCI, Wi-Fi interface, rfkill, and dmesg diagnostics
   --country <CC>      2-letter ISO country code for wireless-regdb (default: CN)
   -h, --help          Show this help
@@ -65,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rollback-wifi|--restore-wifi)
       DO_ROLLBACK_WIFI=1; EXPLICIT_SECTION=1
+      shift
+      ;;
+    --poweroff)
+      DO_POWEROFF=1
       shift
       ;;
     --diag)
@@ -162,29 +168,34 @@ run_diag() {
   done
   echo "--- Recent dmesg (brcm / ibridge / touchbar) ---"
   dmesg | grep -iE "brcm|ibridge|touchbar" | tail -n 30 || true
+  if dmesg | grep -qiE "brcmf_fw_crashed|dongle is not responding"; then
+    warn "Detected BCM43602 firmware crash (brcmf_fw_crashed / dongle not responding)."
+    warn "Run: sudo $0 --rollback-wifi --poweroff  (then unplug charger, wait 15s, power on)."
+  fi
 }
 
 rollback_wifi() {
   log "Rolling back Wi-Fi and DNS changes"
 
   local nvram_path="/lib/firmware/brcm/brcmfmac43602-pcie.txt"
+  # Remove all custom/model-specific brcmfmac43602-pcie*.txt files & symlinks first
+  rm -f /lib/firmware/brcm/brcmfmac43602-pcie*.txt
   if [[ -f "${nvram_path}.bak" ]]; then
     mv -f "${nvram_path}.bak" "$nvram_path"
-    echo "Restored ${nvram_path} from backup."
+    echo "Restored original ${nvram_path} from backup."
   else
-    rm -f "$nvram_path"
-    echo "Removed ${nvram_path}."
+    echo "Removed all /lib/firmware/brcm/brcmfmac43602-pcie*.txt files."
   fi
-
-  # Remove any model-specific symlink/file created by this script
-  rm -f /lib/firmware/brcm/brcmfmac43602-pcie.Apple\ Inc.-MacBookPro*.txt
 
   rm -f /etc/modprobe.d/brcmfmac.conf \
         /etc/udev/rules.d/81-wifi-powersave.rules \
         /etc/systemd/resolved.conf.d/99-omarchy-fast-dns.conf
 
+  echo "--- Remaining brcmfmac43602 firmware files (should be stock .bin/.bin.zst only) ---"
+  ls -la /lib/firmware/brcm/brcmfmac43602* 2>/dev/null || echo "(none)"
+
   udevadm control --reload-rules || true
-  rfkill unblock wifi 2>/dev/null || true
+  rfkill unblock all 2>/dev/null || true
 
   log "Reloading brcmfmac and restarting network services"
   modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null || modprobe -r brcmfmac 2>/dev/null || true
@@ -192,7 +203,7 @@ rollback_wifi() {
   modprobe brcmfmac || warn "modprobe brcmfmac failed (check dmesg below)"
   sleep 2
 
-  for svc in iwd NetworkManager systemd-resolved; do
+  for svc in iwd NetworkManager systemd-networkd systemd-resolved; do
     if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
       systemctl restart "$svc" || true
     fi
@@ -205,8 +216,11 @@ rollback_wifi() {
     ip link show "$wifi_if" || true
   else
     warn "No Wi-Fi interface appeared after reload."
-    warn "BCM43602 PCIe often stays wedged after a failed firmware init until a full power cycle."
-    warn "Run 'sudo poweroff' (wait 10s, then power on) to reset the PCIe card, or inspect dmesg below:"
+    if dmesg | grep -qiE "brcmf_fw_crashed|dongle is not responding"; then
+      warn "BCM43602 firmware is halted/crashed in SRAM (brcmf_fw_crashed / err=-5)."
+    fi
+    warn "A normal 'reboot' does NOT reset BCM43602 PCIe standby power!"
+    warn "You MUST do a full cold power-off: run 'sudo poweroff', unplug charger, wait 15s, then power on."
     dmesg | grep -i brcm | tail -n 25 || true
   fi
 }
@@ -446,6 +460,11 @@ main() {
 
   if [[ "$DO_ROLLBACK_WIFI" -eq 1 ]]; then
     rollback_wifi
+    if [[ "$DO_POWEROFF" -eq 1 ]]; then
+      log "Powering off in 5s to cold-reset BCM43602 PCIe SRAM (unplug charger, wait 15s, then power on)..."
+      sleep 5
+      poweroff
+    fi
     exit 0
   fi
 
@@ -453,6 +472,12 @@ main() {
   [[ "$DO_DNS" -eq 1 ]] && fix_dns
   [[ "$DO_WIFI" -eq 1 ]] && fix_wifi
   [[ "$DO_TOUCHBAR" -eq 1 ]] && fix_touchbar
+
+  if [[ "$DO_POWEROFF" -eq 1 ]]; then
+    log "Done! Powering off in 5s for cold hardware reset (wait 15s, then power on)..."
+    sleep 5
+    poweroff
+  fi
 
   log "Done!"
   cat <<'EOF'
