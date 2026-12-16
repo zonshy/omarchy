@@ -144,23 +144,47 @@ detect_product() {
   fi
 }
 
-detect_kernel_headers_pkg() {
+detect_kernel_pkgbase() {
   local krel pkgbase
   krel="$(uname -r)"
   if [[ -r "/usr/lib/modules/${krel}/pkgbase" ]]; then
     pkgbase="$(cat "/usr/lib/modules/${krel}/pkgbase")"
     if [[ -n "$pkgbase" ]]; then
-      echo "${pkgbase}-headers"
+      echo "$pkgbase"
       return 0
     fi
   fi
   case "$krel" in
-    *omarchy*)  echo "linux-omarchy-headers" ;;
-    *lts*)      echo "linux-lts-headers" ;;
-    *zen*)      echo "linux-zen-headers" ;;
-    *hardened*) echo "linux-hardened-headers" ;;
-    *)          echo "linux-headers" ;;
+    *omarchy*)  echo "linux-omarchy" ;;
+    *lts*)      echo "linux-lts" ;;
+    *zen*)      echo "linux-zen" ;;
+    *hardened*) echo "linux-hardened" ;;
+    *)          echo "linux" ;;
   esac
+}
+
+resolve_target_kernel() {
+  local running kdir kver best=""
+  running="$(uname -r)"
+  # Prefer running kernel if both its modules tree and headers exist
+  if [[ -d "/usr/lib/modules/${running}/kernel" && -d "/usr/lib/modules/${running}/build" ]]; then
+    echo "$running"
+    return 0
+  fi
+  # Otherwise pick the newest installed kernel that has BOTH kernel/ and build/
+  while IFS= read -r kdir; do
+    [[ -n "$kdir" ]] || continue
+    kver="$(basename "$kdir")"
+    if [[ -d "${kdir}/kernel" && -d "${kdir}/build" ]]; then
+      best="$kver"
+    fi
+  done < <(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d | sort -V)
+
+  if [[ -n "$best" ]]; then
+    echo "$best"
+    return 0
+  fi
+  return 1
 }
 
 choose_wifi_mac() {
@@ -444,10 +468,27 @@ fix_touchbar() {
     fi
   fi
 
-  local headers_pkg
-  headers_pkg="$(detect_kernel_headers_pkg)"
-  echo "Installing build dependencies (${headers_pkg}, dkms, base-devel, pahole, git, usbutils)..."
-  pacman -S --needed --noconfirm "$headers_pkg" dkms base-devel pahole git usbutils
+  local running_krel pkgbase headers_pkg target_krel
+  running_krel="$(uname -r)"
+  pkgbase="$(detect_kernel_pkgbase)"
+  headers_pkg="${pkgbase}-headers"
+
+  if [[ -d "/usr/lib/modules/${running_krel}/build" && -d "/usr/lib/modules/${running_krel}/kernel" ]]; then
+    echo "Matching headers already present for running kernel ${running_krel}."
+    pacman -S --needed --noconfirm dkms base-devel pahole git usbutils
+  else
+    # Install BOTH kernel and headers together so Arch/Omarchy versions stay strictly in sync
+    # (prevents "missing X.Y.Z kernel modules tree for module macbook12-spi-driver").
+    echo "Syncing ${pkgbase} + ${headers_pkg} together to keep kernel & headers matched..."
+    pacman -Sy --needed --noconfirm "$pkgbase" "$headers_pkg" dkms base-devel pahole git usbutils
+  fi
+
+  if ! target_krel="$(resolve_target_kernel)"; then
+    err "Could not find any kernel under /usr/lib/modules with both kernel/ and build/ directories."
+    ls -la /usr/lib/modules/ || true
+    return 1
+  fi
+  echo "Target DKMS kernel: ${target_krel} (currently running: ${running_krel})"
 
   cat > /etc/modprobe.d/apple-touchbar.conf <<'EOF'
 # Mandatory on 2016-2017 T1 MacBook Pros: prevents ACPI ASOC.SOCW(1) hard freeze
@@ -494,15 +535,15 @@ EOF
   cp -a "$src_dir" "/usr/src/${pkg_name}-${pkg_ver}"
 
   dkms add -m "$pkg_name" -v "$pkg_ver"
-  dkms build -m "$pkg_name" -v "$pkg_ver"
-  dkms install -m "$pkg_name" -v "$pkg_ver"
+  dkms build -m "$pkg_name" -v "$pkg_ver" -k "$target_krel"
+  dkms install -m "$pkg_name" -v "$pkg_ver" -k "$target_krel"
 
   local rule_file
   while IFS= read -r rule_file; do
     [[ -n "$rule_file" ]] || continue
     install -m 0644 "$rule_file" "/etc/udev/rules.d/$(basename "$rule_file")"
     echo "Installed udev rule: $(basename "$rule_file")"
-  done < <(find "$repo_dir" -maxdepth 2 -name '*.rules')
+  done < <(find "$repo_dir" -maxdepth 4 -name '*.rules')
   udevadm control --reload-rules || true
 
   cat > /etc/modules-load.d/apple-touchbar.conf <<'EOF'
@@ -510,11 +551,15 @@ apple_ibridge
 apple_touchbar
 EOF
 
-  modprobe apple_ibridge || warn "modprobe apple_ibridge returned non-zero (check dmesg)"
-  modprobe apple_touchbar || warn "modprobe apple_touchbar returned non-zero (check dmesg)"
-
-  dmesg | grep -iE 'ibridge|touchbar' | tail -n 20 || true
-  echo "Touch Bar DKMS driver installed."
+  if [[ "$target_krel" == "$running_krel" ]]; then
+    modprobe apple_ibridge || warn "modprobe apple_ibridge returned non-zero (check dmesg)"
+    modprobe apple_touchbar || warn "modprobe apple_touchbar returned non-zero (check dmesg)"
+    dmesg | grep -iE 'ibridge|touchbar' | tail -n 20 || true
+    echo "Touch Bar DKMS driver installed and loaded for ${target_krel}."
+  else
+    warn "Built Touch Bar DKMS driver for upgraded kernel ${target_krel} (currently running ${running_krel})."
+    warn "Skipping live modprobe; reboot (or cold power-off) into ${target_krel} to activate the Touch Bar."
+  fi
 }
 
 fix_dns() {
