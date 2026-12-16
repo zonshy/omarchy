@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Omarchy 4.6 (Arch Linux) hardware fix script for 2016-2017 MacBook Pro (T1 / BCM43602)
 # Covers:
-#   1. Safe Wi-Fi tuning (--wifi): disable power_save + wireless-regdb country code (zero crash risk)
-#   2. Optional BCM43602 Apple NVRAM (--wifi-nvram): opt-in with CRLF strip + auto-rollback
+#   1. Safe Wi-Fi tuning (--wifi): disable power_save + NetworkManager tuning + regdb country code
+#   2. BCM43602 Apple NVRAM (--wifi-nvram): uses bundled proven Omarchy T1 NVRAM (fixes -86 dBm / 2.4GHz-only)
 #   3. Fast DNS (--dns) & Arch mirrorlist optimization (--mirrors)
 #   4. Apple T1 Touch Bar DKMS driver (--touchbar): AJ-dev-i60/t1-touchbar + skip_acpi_power=1 guard
 #   5. Diagnostics (--diag) & Wi-Fi rollback (--rollback-wifi [--poweroff])
 
 set -euo pipefail
 
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 COUNTRY="CN"
+CUSTOM_MAC=""
 DO_WIFI=0
 DO_WIFI_NVRAM=0
 DO_TOUCHBAR=0
@@ -26,20 +28,23 @@ Usage: sudo ./omarchy-mbp2016-fix.sh [OPTIONS]
 
 Options:
   --all               Run safe --wifi, --dns, --mirrors, and --touchbar (default if no flags given)
-  --wifi              Safe Wi-Fi speed fix: power_save off (persistent) + wireless-regdb country code
-  --wifi-nvram        [Opt-in] Install BCM43602 Apple NVRAM .txt (auto-rolls back on failure)
+  --wifi              Safe Wi-Fi tuning: power_save off, NetworkManager configs, wireless-regdb
+  --wifi-nvram        Install bundled BCM43602 Apple NVRAM (fixes -86 dBm signal & unlocks 5 GHz)
+                      Does NOT live-unload brcmfmac; reboot or add --poweroff to activate cleanly
+  --mac <MAC>         Optional Wi-Fi MAC for --wifi-nvram (default: real MAC or deterministic 02:...)
   --dns               Configure fast DNS servers in systemd-resolved
   --mirrors           Refresh Arch pacman mirrorlist using reflector (uses --country when CN)
   --touchbar          Install T1 Touch Bar DKMS driver (with skip_acpi_power=1 freeze guard)
   --diag              Show hardware, Wi-Fi signal/bitrate/power_save/regdom, curl speed test & dmesg
   --rollback-wifi     Undo Wi-Fi/DNS/NVRAM changes, remove brcmfmac43602*.txt, reload driver
-  --poweroff          Cold power-off after rollback/fix (clears wedged BCM43602 firmware SRAM)
-  --country <CC>      2-letter ISO country code for wireless-regdb (default: CN)
+  --poweroff          Cold power-off after fix/rollback (resets BCM43602 SRAM & T1 EFI cleanly)
+  --country <CC>      2-letter ISO country code for wireless-regdb/cfg80211 (default: CN)
   -h, --help          Show this help
 
 Examples:
   sudo ./omarchy-mbp2016-fix.sh --diag
-  sudo ./omarchy-mbp2016-fix.sh --wifi --dns --mirrors --country CN
+  sudo ./omarchy-mbp2016-fix.sh --wifi --wifi-nvram --country CN --poweroff
+  sudo ./omarchy-mbp2016-fix.sh --dns --mirrors --country CN
   sudo ./omarchy-mbp2016-fix.sh --touchbar
   sudo ./omarchy-mbp2016-fix.sh --rollback-wifi --poweroff
 EOF
@@ -58,6 +63,11 @@ while [[ $# -gt 0 ]]; do
     --wifi-nvram)
       DO_WIFI_NVRAM=1; EXPLICIT_SECTION=1
       shift
+      ;;
+    --mac)
+      [[ $# -ge 2 ]] || { echo "Error: --mac requires AA:BB:CC:DD:EE:FF" >&2; exit 2; }
+      CUSTOM_MAC="${2,,}"
+      shift 2
       ;;
     --touchbar)
       DO_TOUCHBAR=1; EXPLICIT_SECTION=1
@@ -117,6 +127,11 @@ if [[ ! "$COUNTRY" =~ ^[A-Z]{2}$ ]]; then
   exit 2
 fi
 
+if [[ -n "$CUSTOM_MAC" && ! "$CUSTOM_MAC" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
+  echo "Error: invalid --mac '$CUSTOM_MAC' (expected aa:bb:cc:dd:ee:ff)" >&2
+  exit 2
+fi
+
 log()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; }
@@ -130,14 +145,51 @@ detect_product() {
 }
 
 detect_kernel_headers_pkg() {
-  local krel
+  local krel pkgbase
   krel="$(uname -r)"
+  if [[ -r "/usr/lib/modules/${krel}/pkgbase" ]]; then
+    pkgbase="$(cat "/usr/lib/modules/${krel}/pkgbase")"
+    if [[ -n "$pkgbase" ]]; then
+      echo "${pkgbase}-headers"
+      return 0
+    fi
+  fi
   case "$krel" in
+    *omarchy*)  echo "linux-omarchy-headers" ;;
     *lts*)      echo "linux-lts-headers" ;;
     *zen*)      echo "linux-zen-headers" ;;
     *hardened*) echo "linux-hardened-headers" ;;
     *)          echo "linux-headers" ;;
   esac
+}
+
+choose_wifi_mac() {
+  if [[ -n "$CUSTOM_MAC" ]]; then
+    echo "$CUSTOM_MAC"
+    return 0
+  fi
+
+  local wifi_if cur_mac=""
+  wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
+  if [[ -n "$wifi_if" && -r "/sys/class/net/${wifi_if}/address" ]]; then
+    cur_mac="$(tr '[:upper:]' '[:lower:]' < "/sys/class/net/${wifi_if}/address")"
+  fi
+
+  # If current MAC is a real non-Broadcom-fallback MAC, keep it
+  if [[ "$cur_mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && [[ "$cur_mac" != 00:90:4c:* ]]; then
+    echo "$cur_mac"
+    return 0
+  fi
+
+  # Otherwise derive a deterministic, valid locally-administered unicast MAC from machine-id
+  local seed hex
+  if [[ -r /etc/machine-id ]]; then
+    seed="$(cat /etc/machine-id)"
+  else
+    seed="$(hostname)-$(detect_product)"
+  fi
+  hex="$(printf '%s' "$seed" | sha256sum | awk '{print $1}')"
+  printf '02:%s:%s:%s:%s:%s\n' "${hex:0:2}" "${hex:2:2}" "${hex:4:2}" "${hex:6:2}" "${hex:8:2}"
 }
 
 check_hardware() {
@@ -160,14 +212,15 @@ run_diag() {
   echo "--- Loaded Wi-Fi / T1 Modules ---"
   lsmod | grep -iE "^(brcm|wl|apple_ibridge|apple_touchbar)" || echo "(none loaded)"
   echo "--- Modprobe Blacklists / Options ---"
-  grep -rn -iE "brcm|broadcom|apple_ibridge|apple_touchbar" /etc/modprobe.d/ /usr/lib/modprobe.d/ 2>/dev/null || echo "(none)"
+  grep -rn -iE "brcm|broadcom|cfg80211|apple_ibridge|apple_touchbar" /etc/modprobe.d/ /usr/lib/modprobe.d/ 2>/dev/null || echo "(none)"
   echo "--- Firmware Files (brcmfmac43602*) ---"
   ls -la /lib/firmware/brcm/brcmfmac43602* 2>/dev/null || echo "(none)"
   echo "--- rfkill ---"
   rfkill list 2>/dev/null || echo "(rfkill unavailable)"
   echo "--- ip link ---"
   ip -br link
-  echo "--- Wi-Fi Link / Power Save / Regdom ---"
+  echo "--- Wi-Fi Bands / Link / Power Save / Regdom ---"
+  iw phy 2>/dev/null | grep -E "^\s*Band [0-9]:" || true
   local wifi_if
   wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
   if [[ -n "$wifi_if" ]]; then
@@ -210,7 +263,11 @@ rollback_wifi() {
   fi
 
   rm -f /etc/modprobe.d/brcmfmac.conf \
+        /etc/modprobe.d/cfg80211.conf \
         /etc/udev/rules.d/81-wifi-powersave.rules \
+        /etc/NetworkManager/conf.d/no-mac-rand.conf \
+        /etc/NetworkManager/conf.d/wifi-powersave.conf \
+        /etc/NetworkManager/dispatcher.d/99-wifi-txpower \
         /etc/systemd/resolved.conf.d/99-omarchy-fast-dns.conf
 
   echo "--- Remaining brcmfmac43602 firmware files (should be stock .bin/.bin.zst only) ---"
@@ -247,25 +304,15 @@ rollback_wifi() {
   fi
 }
 
-wait_for_wifi_if() {
-  local i wifi_if=""
-  for i in 1 2 3 4 5; do
-    wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
-    if [[ -n "$wifi_if" ]]; then
-      echo "$wifi_if"
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 fix_wifi_safe() {
-  log "Applying zero-risk Wi-Fi speed optimizations (country=${COUNTRY}, power_save=off)"
+  log "Applying zero-risk Wi-Fi optimizations (country=${COUNTRY}, power_save=off, NetworkManager)"
 
-  pacman -S --needed --noconfirm iw wireless-regdb
+  if ! command -v iw >/dev/null 2>&1 || [[ ! -f /etc/conf.d/wireless-regdom ]]; then
+    pacman -S --needed --noconfirm iw wireless-regdb || warn "pacman skipped (offline/slow); continuing local configs"
+  fi
 
-  # 1. Persistent wireless regulatory domain (unlocks 5 GHz channels & normal TX power)
+  # 1. Persistent wireless regulatory domain (cfg80211 + wireless-regdom)
+  printf 'options cfg80211 ieee80211_regdom=%s\n' "$COUNTRY" > /etc/modprobe.d/cfg80211.conf
   if [[ -f /etc/conf.d/wireless-regdom ]]; then
     sed -i 's/^WIRELESS_REGDOM=/#WIRELESS_REGDOM=/' /etc/conf.d/wireless-regdom
     if grep -q "^#WIRELESS_REGDOM=\"${COUNTRY}\"" /etc/conf.d/wireless-regdom; then
@@ -274,7 +321,7 @@ fix_wifi_safe() {
       echo "WIRELESS_REGDOM=\"${COUNTRY}\"" >> /etc/conf.d/wireless-regdom
     fi
   fi
-  iw reg set "$COUNTRY" || true
+  iw reg set "$COUNTRY" 2>/dev/null || true
 
   # 2. Persistent udev rule to keep Wi-Fi power_save off
   cat > /etc/udev/rules.d/81-wifi-powersave.rules <<'EOF'
@@ -282,11 +329,35 @@ ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/bin/iw dev $name set 
 EOF
   udevadm control --reload-rules || true
 
-  # 3. Apply power_save off immediately (no driver unload, zero crash risk)
+  # 3. NetworkManager optimizations for BCM43602 (disable scan MAC randomization & Wi-Fi powersave)
+  if [[ -d /etc/NetworkManager ]]; then
+    mkdir -p /etc/NetworkManager/conf.d /etc/NetworkManager/dispatcher.d
+    cat > /etc/NetworkManager/conf.d/no-mac-rand.conf <<'EOF'
+[device]
+wifi.scan-rand-mac-address=no
+EOF
+    cat > /etc/NetworkManager/conf.d/wifi-powersave.conf <<'EOF'
+[connection]
+wifi.powersave = 2
+EOF
+    cat > /etc/NetworkManager/dispatcher.d/99-wifi-txpower <<'EOF'
+#!/bin/sh
+case "$1" in
+    wl*)
+        if [ "$2" = "up" ] && command -v iw >/dev/null 2>&1; then
+            iw dev "$1" set power_save off 2>/dev/null || true
+            iw dev "$1" set txpower fixed 2300 2>/dev/null || true
+        fi
+        ;;
+esac
+EOF
+    chmod 0755 /etc/NetworkManager/dispatcher.d/99-wifi-txpower
+  fi
+
   local wifi_if
   wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
   if [[ -n "$wifi_if" ]]; then
-    iw dev "$wifi_if" set power_save off || true
+    iw dev "$wifi_if" set power_save off 2>/dev/null || true
     echo "Current Wi-Fi status (${wifi_if}):"
     iw dev "$wifi_if" link || true
     iw dev "$wifi_if" get power_save || true
@@ -298,7 +369,7 @@ EOF
 }
 
 fix_wifi_nvram() {
-  log "[Opt-in] Installing Broadcom BCM43602 Apple NVRAM calibration file"
+  log "Installing proven Omarchy T1 BCM43602 NVRAM (fixes -86 dBm / 2.4GHz-only)"
 
   if ! lspci -nn | grep -qi "14e4:43ba"; then
     err "Broadcom BCM43602 (PCI ID 14e4:43ba) not detected by lspci."
@@ -307,22 +378,32 @@ fix_wifi_nvram() {
     return 1
   fi
 
-  pacman -S --needed --noconfirm iw curl
+  local src_nvram="${SCRIPT_DIR}/firmware/brcmfmac43602-pcie.txt"
+  local tmp_nvram
+  tmp_nvram="$(mktemp)"
+  trap 'rm -f "$tmp_nvram"' RETURN
 
-  local wifi_if=""
-  wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
-  if [[ -z "$wifi_if" ]]; then
-    err "No active Wi-Fi interface found via 'iw dev'. Cannot safely read your real MAC address."
+  if [[ -r "$src_nvram" ]]; then
+    echo "Using bundled NVRAM: ${src_nvram}"
+    tr -d '\r' < "$src_nvram" > "$tmp_nvram"
+  else
+    echo "Bundled NVRAM not found; fetching from nohzafk/omarchy-macbookpro-t1..."
+    curl -fsSL "https://raw.githubusercontent.com/nohzafk/omarchy-macbookpro-t1/main/firmware/brcmfmac43602-pcie.txt" \
+      | tr -d '\r' > "$tmp_nvram"
+  fi
+
+  if ! grep -q '^devid=0x43ba' "$tmp_nvram" || ! grep -q '^macaddr=' "$tmp_nvram"; then
+    err "NVRAM file failed validation (missing devid=0x43ba or macaddr=); aborting."
     return 1
   fi
 
-  local real_mac=""
-  real_mac="$(cat "/sys/class/net/${wifi_if}/address" 2>/dev/null || true)"
-  if [[ ! "$real_mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || [[ "$real_mac" == "00:90:4c:0d:f4:3e" ]]; then
-    err "Invalid or placeholder MAC address detected ('${real_mac}'). Aborting NVRAM install."
-    return 1
-  fi
-  echo "Wireless interface: ${wifi_if} (MAC: ${real_mac})"
+  local target_mac
+  target_mac="$(choose_wifi_mac)"
+  echo "Setting macaddr=${target_mac} (keeping Apple ccode=00 / regrev=245 / boardflags untouched)"
+  sed -i "s/^macaddr=.*/macaddr=${target_mac}/" "$tmp_nvram"
+
+  # Remove any old modprobe brcmfmac.conf that could conflict
+  rm -f /etc/modprobe.d/brcmfmac.conf
 
   local nvram_path="/lib/firmware/brcm/brcmfmac43602-pcie.txt"
   local product
@@ -332,19 +413,6 @@ fix_wifi_nvram() {
     cp -a "$nvram_path" "${nvram_path}.bak"
   fi
 
-  local tmp_nvram
-  tmp_nvram="$(mktemp)"
-  trap 'rm -f "$tmp_nvram"' RETURN
-
-  curl -fsSL "https://bugzilla.kernel.org/attachment.cgi?id=285753" | tr -d '\r' > "$tmp_nvram"
-  if ! grep -q '^devid=0x43ba' "$tmp_nvram" || ! grep -q '^macaddr=' "$tmp_nvram"; then
-    err "Downloaded NVRAM file failed validation (missing devid=0x43ba or macaddr=); aborting."
-    return 1
-  fi
-
-  # Replace only placeholder MAC; keep Apple's ccode=X3 / regrev=15 so firmware CLM loads cleanly.
-  sed -i "s/^macaddr=.*/macaddr=${real_mac}/" "$tmp_nvram"
-
   install -m 0644 "$tmp_nvram" "$nvram_path"
   if [[ "$product" == MacBookPro13,* || "$product" == MacBookPro14,* ]]; then
     ln -sf "brcmfmac43602-pcie.txt" "/lib/firmware/brcm/brcmfmac43602-pcie.Apple Inc.-${product}.txt"
@@ -352,26 +420,14 @@ fix_wifi_nvram() {
   rm -f "$tmp_nvram"
   trap - RETURN
 
-  log "Reloading brcmfmac module..."
-  modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null || modprobe -r brcmfmac 2>/dev/null || true
-  sleep 1
-  modprobe brcmfmac || true
+  echo "Installed ${nvram_path}:"
+  ls -la /lib/firmware/brcm/brcmfmac43602*
 
-  if wifi_if="$(wait_for_wifi_if)"; then
-    iw dev "$wifi_if" set power_save off || true
-    for svc in iwd NetworkManager; do
-      if systemctl is-active --quiet "$svc" 2>/dev/null; then
-        systemctl restart "$svc" || true
-      fi
-    done
-    sleep 2
-    iw dev "$wifi_if" link || true
-    echo "BCM43602 NVRAM applied (${wifi_if} is active)."
-  else
-    err "Wi-Fi interface did not come back after loading NVRAM! Auto-rolling back..."
-    rollback_wifi
-    return 1
-  fi
+  # IMPORTANT: Do NOT live-unload brcmfmac while NetworkManager holds it (can wedge BCM43602).
+  echo
+  echo "NVRAM installed cleanly. A full reboot/cold power-off is required to load it"
+  echo "(skipping live rmmod because NetworkManager holds brcmfmac and live reload can wedge BCM43602)."
+  echo "After reboot, verify with: sudo $0 --diag"
 }
 
 fix_touchbar() {
@@ -529,10 +585,13 @@ main() {
   log "Done!"
   cat <<'EOF'
 Next steps:
-  1. Run 'sudo ./omarchy-mbp2016-fix.sh --diag' to check Wi-Fi signal/bitrate/power_save and download speed.
-  2. If you installed --touchbar, do a FULL COLD POWER-OFF (sudo poweroff, wait ~15s, then power on).
-  3. If Wi-Fi signal is still < -75 dBm next to your router, you can optionally test --wifi-nvram
-     (it auto-rolls back if the interface fails, or recover with --rollback-wifi --poweroff).
+  1. If you ran --wifi-nvram or --touchbar, do a FULL COLD POWER-OFF (sudo poweroff, wait ~15s, power on).
+  2. After booting back up, run 'sudo ./omarchy-mbp2016-fix.sh --diag' to confirm:
+     - MAC is no longer 00:90:4c:...
+     - iw phy shows Band 1 AND Band 2 (5 GHz)
+     - signal improves from -86 dBm to ~ -40..-55 dBm
+  3. If Wi-Fi ever fails after NVRAM, run:
+       sudo ./omarchy-mbp2016-fix.sh --rollback-wifi --poweroff
   4. If boot ever hangs due to the Touch Bar module, press 'E' in Limine and append:
        modprobe.blacklist=apple_ibridge,apple_touchbar
 EOF
