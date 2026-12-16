@@ -477,10 +477,15 @@ fix_touchbar() {
     echo "Matching headers already present for running kernel ${running_krel}."
     pacman -S --needed --noconfirm dkms base-devel pahole git usbutils
   else
-    # Full sync (-Syu) so kernel, headers, and kernel-pinned modules (e.g. linux-omarchy-xpadneo)
-    # upgrade together cleanly with no partial-upgrade dependency conflicts.
-    echo "Syncing system + ${pkgbase} + ${headers_pkg} together (-Syu)..."
-    pacman -Syu --needed --noconfirm "$pkgbase" "$headers_pkg" dkms base-devel pahole git usbutils
+    # Sync ONLY the kernel, its headers, and all installed repo-backed ${pkgbase}-* modules
+    # (e.g. linux-omarchy-xpadneo) together. This avoids unrelated broken desktop packages
+    # during full -Syu (like hyprgraphics / dotnet-runtime / pinta) while keeping kernel deps matched.
+    echo "Syncing ${pkgbase}, ${headers_pkg}, and installed ${pkgbase}-* modules together..."
+    pacman -Sy --noconfirm
+    local kernel_deps=()
+    mapfile -t kernel_deps < <(comm -12 <(pacman -Qq | grep "^${pkgbase}-" | sort || true) <(pacman -Slq | sort))
+    echo "Kernel package set: ${pkgbase} ${headers_pkg} ${kernel_deps[*]:-}"
+    pacman -S --needed --noconfirm "$pkgbase" "$headers_pkg" ${kernel_deps[@]+"${kernel_deps[@]}"} dkms base-devel pahole git usbutils
   fi
 
   if ! target_krel="$(resolve_target_kernel)"; then
