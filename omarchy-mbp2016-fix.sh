@@ -116,7 +116,7 @@ check_hardware() {
 fix_wifi() {
   log "Fixing Broadcom BCM43602 Wi-Fi (country=${COUNTRY})"
 
-  pacman -S --needed --noconfirm iw wireless-regdom curl
+  pacman -S --needed --noconfirm iw wireless-regdb curl
 
   local wifi_if=""
   wifi_if="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
