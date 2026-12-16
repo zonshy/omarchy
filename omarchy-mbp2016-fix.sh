@@ -477,10 +477,10 @@ fix_touchbar() {
     echo "Matching headers already present for running kernel ${running_krel}."
     pacman -S --needed --noconfirm dkms base-devel pahole git usbutils
   else
-    # Install BOTH kernel and headers together so Arch/Omarchy versions stay strictly in sync
-    # (prevents "missing X.Y.Z kernel modules tree for module macbook12-spi-driver").
-    echo "Syncing ${pkgbase} + ${headers_pkg} together to keep kernel & headers matched..."
-    pacman -Sy --needed --noconfirm "$pkgbase" "$headers_pkg" dkms base-devel pahole git usbutils
+    # Full sync (-Syu) so kernel, headers, and kernel-pinned modules (e.g. linux-omarchy-xpadneo)
+    # upgrade together cleanly with no partial-upgrade dependency conflicts.
+    echo "Syncing system + ${pkgbase} + ${headers_pkg} together (-Syu)..."
+    pacman -Syu --needed --noconfirm "$pkgbase" "$headers_pkg" dkms base-devel pahole git usbutils
   fi
 
   if ! target_krel="$(resolve_target_kernel)"; then
